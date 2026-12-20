@@ -42,31 +42,17 @@ final class StringJsonDecoder {
     final src = _src;
     final len = _len;
     var pos = _pos;
-    if (pos >= len) return;
-    final c0 = src.codeUnitAt(pos);
-    if (c0 == 0x20) {
-      pos++;
-      if (pos >= len || src.codeUnitAt(pos) > 0x20) {
-        _pos = pos;
-        return;
-      }
-    } else if (c0 == 0x0A || c0 == 0x0D || c0 == 0x09) {
-      pos++;
-    } else {
-      return;
-    }
-
     while (pos < len) {
       final c = src.codeUnitAt(pos);
       if (c == 0x20) {
         pos++;
-        while (pos < len && src.codeUnitAt(pos) == 0x20) {
-          pos++;
-        }
         continue;
       }
-      if (c != 0x0A && c != 0x0D && c != 0x09) break;
-      pos++;
+      if (c == 0x0A || c == 0x0D || c == 0x09) {
+        pos++;
+        continue;
+      }
+      break;
     }
     _pos = pos;
   }
@@ -108,48 +94,155 @@ final class StringJsonDecoder {
     if (nextDepth > maxDepth) {
       _fail('Maximum nesting depth ($maxDepth) exceeded');
     }
-    _pos++;
     final src = _src;
     final len = _len;
-    if (_pos < len && src.codeUnitAt(_pos) <= 0x20) _skipWhitespace();
-    if (_pos >= len) _fail('Unterminated object');
+    var pos = _pos + 1; // consume '{'
+    while (pos < len) {
+      final c = src.codeUnitAt(pos);
+      if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+      pos++;
+    }
+    if (pos >= len) _failAt('Unterminated object', pos);
 
     final map = <String, dynamic>{};
-    if (src.codeUnitAt(_pos) == 0x7D) {
-      _pos++;
+    if (src.codeUnitAt(pos) == 0x7D) {
+      _pos = pos + 1;
       return map;
     }
 
     while (true) {
-      if (_pos >= len || src.codeUnitAt(_pos) != 0x22) {
-        _fail('Expected property name string');
+      if (pos >= len || src.codeUnitAt(pos) != 0x22) {
+        _failAt('Expected property name string', pos);
       }
+      _pos = pos;
       final key = supportsPackedKeyCache ? _parseKey() : _parseString();
+      pos = _pos;
 
-      if (_pos < len && src.codeUnitAt(_pos) <= 0x20) _skipWhitespace();
-      if (_pos >= len || src.codeUnitAt(_pos) != 0x3A) {
-        _fail('Expected ":" after property name');
+      if (pos < len && src.codeUnitAt(pos) <= 0x20) {
+        while (pos < len) {
+          final c = src.codeUnitAt(pos);
+          if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+          pos++;
+        }
       }
-      _pos++;
+      if (pos >= len || src.codeUnitAt(pos) != 0x3A) {
+        _failAt('Expected ":" after property name', pos);
+      }
+      pos++; // consume ':'
 
-      if (_pos < len && src.codeUnitAt(_pos) <= 0x20) _skipWhitespace();
-      if (_pos >= len) _fail('Expected value after ":"');
-      map[key] = _parseValue(nextDepth);
+      if (pos < len && src.codeUnitAt(pos) <= 0x20) {
+        while (pos < len) {
+          final c = src.codeUnitAt(pos);
+          if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+          pos++;
+        }
+      }
+      if (pos >= len) _failAt('Expected value after ":"', pos);
 
-      if (_pos < len && src.codeUnitAt(_pos) <= 0x20) _skipWhitespace();
-      if (_pos >= len) _fail('Unterminated object');
+      final vc = src.codeUnitAt(pos);
+      final Object? value;
+      if (vc == 0x22) {
+        _pos = pos;
+        value = _parseString();
+        pos = _pos;
+      } else if (vc >= 0x31 && vc <= 0x39) {
+        var v = vc - 0x30;
+        var p = pos + 1;
+        final fastEnd = pos + 15 < len ? pos + 15 : len;
+        while (p < fastEnd) {
+          final d = src.codeUnitAt(p) ^ 0x30;
+          if (d > 9) break;
+          v = v * 10 + d;
+          p++;
+        }
+        if (p < len) {
+          final nc = src.codeUnitAt(p);
+          if (nc == 0x2C || nc == 0x7D || nc == 0x20 || nc == 0x0A || nc == 0x0D || nc == 0x09) {
+            value = v;
+            pos = p;
+          } else {
+            _pos = pos;
+            value = _parseNumber();
+            pos = _pos;
+          }
+        } else {
+          value = v;
+          pos = p;
+        }
+      } else if (vc == 0x30 &&
+          pos + 1 < len &&
+          (src.codeUnitAt(pos + 1) == 0x2C ||
+              src.codeUnitAt(pos + 1) == 0x7D ||
+              src.codeUnitAt(pos + 1) == 0x20 ||
+              src.codeUnitAt(pos + 1) == 0x0A ||
+              src.codeUnitAt(pos + 1) == 0x0D ||
+              src.codeUnitAt(pos + 1) == 0x09)) {
+        value = 0;
+        pos++;
+      } else if (vc == 0x74 &&
+          pos + 4 <= len &&
+          src.codeUnitAt(pos + 1) == 0x72 &&
+          src.codeUnitAt(pos + 2) == 0x75 &&
+          src.codeUnitAt(pos + 3) == 0x65) {
+        value = true;
+        pos += 4;
+      } else if (vc == 0x66 &&
+          pos + 5 <= len &&
+          src.codeUnitAt(pos + 1) == 0x61 &&
+          src.codeUnitAt(pos + 2) == 0x6C &&
+          src.codeUnitAt(pos + 3) == 0x73 &&
+          src.codeUnitAt(pos + 4) == 0x65) {
+        value = false;
+        pos += 5;
+      } else if (vc == 0x6E &&
+          pos + 4 <= len &&
+          src.codeUnitAt(pos + 1) == 0x75 &&
+          src.codeUnitAt(pos + 2) == 0x6C &&
+          src.codeUnitAt(pos + 3) == 0x6C) {
+        value = null;
+        pos += 4;
+      } else if (vc == 0x7B) {
+        _pos = pos;
+        value = _parseObject(nextDepth);
+        pos = _pos;
+      } else if (vc == 0x5B) {
+        _pos = pos;
+        value = _parseArray(nextDepth);
+        pos = _pos;
+      } else {
+        _pos = pos;
+        value = _parseValue(nextDepth);
+        pos = _pos;
+      }
 
-      final sep = src.codeUnitAt(_pos);
+      map[key] = value;
+
+      if (pos < len && src.codeUnitAt(pos) <= 0x20) {
+        while (pos < len) {
+          final c = src.codeUnitAt(pos);
+          if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+          pos++;
+        }
+      }
+      if (pos >= len) _failAt('Unterminated object', pos);
+
+      final sep = src.codeUnitAt(pos);
       if (sep == 0x2C) {
-        _pos++;
-        if (_pos < len && src.codeUnitAt(_pos) <= 0x20) _skipWhitespace();
+        pos++;
+        if (pos < len && src.codeUnitAt(pos) <= 0x20) {
+          while (pos < len) {
+            final c = src.codeUnitAt(pos);
+            if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+            pos++;
+          }
+        }
         continue;
       }
       if (sep == 0x7D) {
-        _pos++;
+        _pos = pos + 1;
         return map;
       }
-      _fail('Expected "," or "}" in object');
+      _failAt('Expected "," or "}" in object', pos);
     }
   }
 
@@ -234,94 +327,107 @@ final class StringJsonDecoder {
     _fail('Invalid literal');
   }
 
-  String _parseKey() {
+  @pragma('vm:prefer-inline')
+  String _parseKey() => _parseCachedString(_keyCache);
+
+  @pragma('vm:prefer-inline')
+  String _parseString() => _parseStringFrom(_pos + 1, _pos + 1);
+
+  String _parseCachedString(StringKeyCache cache) {
     final src = _src;
     final len = _len;
+    final lut = asciiStringStopLut;
     final start = _pos + 1;
     var pos = start;
 
-    // Pack first 1..8 ASCII code units into one 64-bit word while scanning for '"'.
+    // Pack first 1..8 ASCII code units at 7 bits each (max 56 bits -> always Smi).
     final end1 = start + 8 < len ? start + 8 : len;
     var w1 = 0;
     while (pos < end1) {
       final c = src.codeUnitAt(pos);
-      if (c > 0x5C && c < 0x80) {
-        w1 = (w1 << 8) | c;
-        pos++;
-        continue;
-      }
-      if (c == 0x22) {
-        _pos = pos + 1;
-        final keyLen = pos - start;
-        if (keyLen == 0) return '';
-        return _keyCache.lookupOrInsert1(w1, keyLen, src, start, pos);
-      }
-      if (c < 0x20 || c == 0x5C) {
+      if (c < 128) {
+        final cls = lut[c];
+        if (cls == 0) {
+          w1 = (w1 << 7) | c;
+          pos++;
+          continue;
+        }
+        if (cls == 1) {
+          _pos = pos + 1;
+          final keyLen = pos - start;
+          if (keyLen == 0) return '';
+          return cache.lookupOrInsert1(w1, keyLen, src, start, pos);
+        }
         return _parseStringSlow(start, pos);
       }
-      if (c >= 0x80) {
-        return _parseStringFrom(start, pos + 1);
-      }
-      w1 = (w1 << 8) | c;
-      pos++;
+      return _parseStringFrom(start, pos + 1);
     }
 
     if (pos < len && src.codeUnitAt(pos) == 0x22) {
       _pos = pos + 1;
-      return _keyCache.lookupOrInsert1(w1, 8, src, start, pos);
+      return cache.lookupOrInsert1(w1, 8, src, start, pos);
     }
 
-    // Pack chars 9..16 into a second 64-bit word.
+    // Pack chars 9..16 at 7 bits each (max 56 bits -> always Smi).
     final end2 = start + 16 < len ? start + 16 : len;
     var w2 = 0;
     while (pos < end2) {
       final c = src.codeUnitAt(pos);
-      if (c > 0x5C && c < 0x80) {
-        w2 = (w2 << 8) | c;
-        pos++;
-        continue;
-      }
-      if (c == 0x22) {
-        _pos = pos + 1;
-        return _keyCache.lookupOrInsert2(w1, w2, pos - start, src, start, pos);
-      }
-      if (c < 0x20 || c == 0x5C) {
+      if (c < 128) {
+        final cls = lut[c];
+        if (cls == 0) {
+          w2 = (w2 << 7) | c;
+          pos++;
+          continue;
+        }
+        if (cls == 1) {
+          _pos = pos + 1;
+          return cache.lookupOrInsert2(w1, w2, pos - start, src, start, pos);
+        }
         return _parseStringSlow(start, pos);
       }
-      if (c >= 0x80) {
-        return _parseStringFrom(start, pos + 1);
-      }
-      w2 = (w2 << 8) | c;
-      pos++;
+      return _parseStringFrom(start, pos + 1);
     }
 
     if (pos < len && src.codeUnitAt(pos) == 0x22) {
       _pos = pos + 1;
-      return _keyCache.lookupOrInsert2(w1, w2, 16, src, start, pos);
+      return cache.lookupOrInsert2(w1, w2, 16, src, start, pos);
     }
 
-    // Scan remaining chars of 17+ char keys.
-    final lut = asciiStringStopLut;
+    // Scan remaining chars of 17+ char strings using 4-way unrolled ASCII LUT.
+    final end4 = len - 4;
     while (pos < len) {
-      final c = src.codeUnitAt(pos);
-      if (c < 128 && lut[c] != 0) {
-        if (c == 0x22) {
-          _pos = pos + 1;
-          final keyLen = pos - start;
-          if (keyLen <= 40) {
-            return _keyCache.lookupOrInsertLong(w1, w2, keyLen, src, start, pos);
-          }
-          return src.substring(start, pos);
+      while (pos <= end4) {
+        final c0 = src.codeUnitAt(pos);
+        final c1 = src.codeUnitAt(pos + 1);
+        final c2 = src.codeUnitAt(pos + 2);
+        final c3 = src.codeUnitAt(pos + 3);
+        if ((c0 | c1 | c2 | c3) < 128 &&
+            (lut[c0] | lut[c1] | lut[c2] | lut[c3]) == 0) {
+          pos += 4;
+          continue;
         }
-        return _parseStringSlow(start, pos);
+        break;
       }
-      pos++;
+      while (pos < len) {
+        final c = src.codeUnitAt(pos);
+        if (c < 128 && lut[c] != 0) {
+          if (c == 0x22) {
+            _pos = pos + 1;
+            final keyLen = pos - start;
+            if (keyLen <= 40) {
+              return cache.lookupOrInsertLong(w1, w2, keyLen, src, start, pos);
+            }
+            return src.substring(start, pos);
+          }
+          return _parseStringSlow(start, pos);
+        }
+        pos++;
+        if (c >= 128 && pos <= end4) break;
+      }
     }
     _failAt('Unterminated string', pos);
   }
-
-  @pragma('vm:prefer-inline')
-  String _parseString() => _parseStringFrom(_pos + 1, _pos + 1);
 
   String _parseStringFrom(int start, int pos) {
     final src = _src;
