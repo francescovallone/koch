@@ -1,0 +1,11 @@
+name: koch
+description: A sample command-line application.
+version: 0.0.1-dev
+# repository: https://github.com/my_org/my_repo
+
+environment:
+  sdk: '>=3.13.0 <4.0.0'
+
+dev_dependencies:
+  lints: ^6.1.0
+  test: ^1.24.0
