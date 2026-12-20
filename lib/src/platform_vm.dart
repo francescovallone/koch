@@ -79,22 +79,18 @@ int _stringStopMask32(int w) {
 }
 
 /// Scans forward through unescaped ASCII bytes (`0x20..0x7F` excluding `"` and `\`).
-/// Uses Smi-safe 32-bit SWAR for the first 12 bytes (zero Mint boxing in JIT,
-/// cheap on ARM64) and escalates to 64-bit SWAR for long strings.
+/// Uses Smi-safe 32-bit SWAR for short/medium strings (up to 28 bytes: zero Mint
+/// boxing in JIT, cheap on ARM64) and escalates to 64-bit SWAR for long strings.
 @pragma('vm:prefer-inline')
 int scanAsciiString(Uint8List bytes, ByteData? bd, int pos, int len) {
   if (bd != null) {
-    // Fast 32-bit SWAR pass (4 bytes/step, 100% Smi) covers short API strings.
     final end4 = len - 4;
-    if (pos <= end4) {
-      final m0 = _stringStopMask32(bd.getUint32(pos, Endian.little));
-      if (m0 != 0) return pos + _firstByteIndex32(m0);
+    final limit32 = pos + 24;
+    final stop32 = limit32 < end4 ? limit32 : end4;
+    while (pos <= stop32) {
+      final m = _stringStopMask32(bd.getUint32(pos, Endian.little));
+      if (m != 0) return pos + _firstByteIndex32(m);
       pos += 4;
-      if (pos <= end4) {
-        final m1 = _stringStopMask32(bd.getUint32(pos, Endian.little));
-        if (m1 != 0) return pos + _firstByteIndex32(m1);
-        pos += 4;
-      }
     }
     // Escalate to 64-bit SWAR for longer strings (e.g. gsoc-2018 descriptions).
     final end8 = len - 8;

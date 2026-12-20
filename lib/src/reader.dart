@@ -840,77 +840,83 @@ final class KochReader {
     final bd = _byteData;
     final len = _len;
     var pos = _pos + 1; // consume '{'
-    if (pos < len && bytes[pos] <= 0x20) {
-      if (bytes[pos] == 0x0A) pos++;
-      if (bd != null) {
-        final end4 = len - 4;
-        while (pos <= end4 && bd.getUint32(pos, Endian.little) == 0x20202020) {
-          pos += 4;
-        }
-      }
-      while (pos < len) {
-        final c = bytes[pos];
-        if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+    if (pos >= len) _failAt('Unterminated object', pos);
+    var b = bytes[pos];
+    if (b <= 0x20) {
+      if (b == 0x0A) {
         pos++;
+        if (pos >= len) _failAt('Unterminated object', pos);
+        b = bytes[pos];
+      }
+      if (b == 0x20) {
+        if (bd != null) {
+          final end4 = len - 4;
+          while (pos <= end4 && bd.getUint32(pos, Endian.little) == 0x20202020) {
+            pos += 4;
+          }
+        }
+        while (pos < len && bytes[pos] == 0x20) {
+          pos++;
+        }
+        if (pos >= len) _failAt('Unterminated object', pos);
+        b = bytes[pos];
+      }
+      while (b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09) {
+        pos++;
+        if (pos >= len) _failAt('Unterminated object', pos);
+        b = bytes[pos];
       }
     }
-    if (pos >= len) _failAt('Unterminated object', pos);
 
     final map = <String, dynamic>{};
-    if (bytes[pos] == 0x7D) {
+    if (b == 0x7D) {
       _pos = pos + 1;
       return map;
     }
 
     while (true) {
-      if (pos >= len || bytes[pos] != 0x22) {
+      if (b != 0x22) {
         _failAt('Expected property name string', pos);
       }
       _pos = pos;
       final key = supportsPackedKeyCache ? _parseKey() : _parseString();
       pos = _pos;
 
-      if (pos < len && bytes[pos] <= 0x20) {
-        while (pos < len) {
-          final c = bytes[pos];
-          if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+      if (pos >= len) _failAt('Expected ":" after property name', pos);
+      b = bytes[pos];
+      if (b != 0x3A) {
+        while (b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09) {
           pos++;
+          if (pos >= len) _failAt('Expected ":" after property name', pos);
+          b = bytes[pos];
         }
-      }
-      if (pos >= len || bytes[pos] != 0x3A) {
-        _failAt('Expected ":" after property name', pos);
+        if (b != 0x3A) _failAt('Expected ":" after property name', pos);
       }
       pos++; // consume ':'
 
-      if (pos < len && bytes[pos] <= 0x20) {
-        if (bytes[pos] == 0x20) {
+      if (pos >= len) _failAt('Expected value after ":"', pos);
+      var vb = bytes[pos];
+      if (vb <= 0x20) {
+        if (vb == 0x20) {
           pos++;
-          if (pos < len && bytes[pos] <= 0x20) {
-            while (pos < len) {
-              final c = bytes[pos];
-              if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
-              pos++;
-            }
-          }
-        } else {
-          while (pos < len) {
-            final c = bytes[pos];
-            if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
-            pos++;
-          }
+          if (pos >= len) _failAt('Expected value after ":"', pos);
+          vb = bytes[pos];
+        }
+        while (vb == 0x20 || vb == 0x0A || vb == 0x0D || vb == 0x09) {
+          pos++;
+          if (pos >= len) _failAt('Expected value after ":"', pos);
+          vb = bytes[pos];
         }
       }
-      if (pos >= len) _failAt('Expected value after ":"', pos);
 
       // Inline hot-path value dispatch keeping `pos` in register.
-      final vb = bytes[pos];
       final Object? value;
       if (vb == 0x22) {
         _pos = pos;
         value = _parseString();
         pos = _pos;
       } else if (vb >= 0x31 && vb <= 0x39) {
-        // Fast inline positive integer path (falls back to _parseNumber on '.', 'e', 'E', or >15 digits).
+        // Fast inline positive integer and Clinger decimal float path.
         var v = vb - 0x30;
         var p = pos + 1;
         final fastEnd = pos + 15 < len ? pos + 15 : len;
@@ -925,6 +931,38 @@ final class KochReader {
           if (nb == 0x2C || nb == 0x7D || nb == 0x20 || nb == 0x0A || nb == 0x0D || nb == 0x09) {
             value = v;
             pos = p;
+          } else if (nb == 0x2E && p - pos <= 14 && p + 1 < len) {
+            var fp = p + 1;
+            final d0 = bytes[fp] ^ 0x30;
+            if (d0 <= 9) {
+              v = v * 10 + d0;
+              fp++;
+              final fracEnd = pos + 16 < len ? pos + 16 : len;
+              while (fp < fracEnd) {
+                final d = bytes[fp] ^ 0x30;
+                if (d > 9) break;
+                v = v * 10 + d;
+                fp++;
+              }
+              if (fp >= len) {
+                value = v.toDouble() / pow10Table[fp - p - 1];
+                pos = fp;
+              } else {
+                final tb = bytes[fp];
+                if (tb == 0x2C || tb == 0x7D || tb == 0x20 || tb == 0x0A || tb == 0x0D || tb == 0x09) {
+                  value = v.toDouble() / pow10Table[fp - p - 1];
+                  pos = fp;
+                } else {
+                  _pos = pos;
+                  value = _parseNumber();
+                  pos = _pos;
+                }
+              }
+            } else {
+              _pos = pos;
+              value = _parseNumber();
+              pos = _pos;
+            }
           } else {
             _pos = pos;
             value = _parseNumber();
@@ -982,38 +1020,62 @@ final class KochReader {
 
       map[key] = value;
 
-      if (pos < len && bytes[pos] <= 0x20) {
-        if (bytes[pos] == 0x0A) pos++;
-        if (bd != null) {
-          final end4 = len - 4;
-          while (pos <= end4 && bd.getUint32(pos, Endian.little) == 0x20202020) {
-            pos += 4;
-          }
-        }
-        while (pos < len) {
-          final c = bytes[pos];
-          if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
-          pos++;
-        }
-      }
       if (pos >= len) _failAt('Unterminated object', pos);
-
-      final sep = bytes[pos];
-      if (sep == 0x2C) {
-        pos++; // consume ','
-        if (pos < len && bytes[pos] <= 0x20) {
-          if (bytes[pos] == 0x0A) pos++;
+      var sep = bytes[pos];
+      if (sep <= 0x20) {
+        if (sep == 0x0A) {
+          pos++;
+          if (pos >= len) _failAt('Unterminated object', pos);
+          sep = bytes[pos];
+        }
+        if (sep == 0x20) {
           if (bd != null) {
             final end4 = len - 4;
-            while (pos <= end4 &&
-                bd.getUint32(pos, Endian.little) == 0x20202020) {
+            while (pos <= end4 && bd.getUint32(pos, Endian.little) == 0x20202020) {
               pos += 4;
             }
           }
-          while (pos < len) {
-            final c = bytes[pos];
-            if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+          while (pos < len && bytes[pos] == 0x20) {
             pos++;
+          }
+          if (pos >= len) _failAt('Unterminated object', pos);
+          sep = bytes[pos];
+        }
+        while (sep == 0x20 || sep == 0x0A || sep == 0x0D || sep == 0x09) {
+          pos++;
+          if (pos >= len) _failAt('Unterminated object', pos);
+          sep = bytes[pos];
+        }
+      }
+
+      if (sep == 0x2C) {
+        pos++; // consume ','
+        if (pos >= len) _failAt('Unterminated object', pos);
+        b = bytes[pos];
+        if (b <= 0x20) {
+          if (b == 0x0A) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated object', pos);
+            b = bytes[pos];
+          }
+          if (b == 0x20) {
+            if (bd != null) {
+              final end4 = len - 4;
+              while (pos <= end4 &&
+                  bd.getUint32(pos, Endian.little) == 0x20202020) {
+                pos += 4;
+              }
+            }
+            while (pos < len && bytes[pos] == 0x20) {
+              pos++;
+            }
+            if (pos >= len) _failAt('Unterminated object', pos);
+            b = bytes[pos];
+          }
+          while (b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated object', pos);
+            b = bytes[pos];
           }
         }
         continue;
@@ -1031,32 +1093,94 @@ final class KochReader {
     if (nextDepth > maxDepth) {
       _fail('Maximum nesting depth ($maxDepth) exceeded');
     }
-    _pos++;
     final bytes = _bytes;
+    final bd = _byteData;
     final len = _len;
-    if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
-    if (_pos >= len) _fail('Unterminated array');
+    var pos = _pos + 1; // consume '['
+    if (pos >= len) _failAt('Unterminated array', pos);
+    var b = bytes[pos];
+    if (b <= 0x20) {
+      if (b == 0x0A) {
+        pos++;
+        if (pos >= len) _failAt('Unterminated array', pos);
+        b = bytes[pos];
+      }
+      while (b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09) {
+        pos++;
+        if (pos >= len) _failAt('Unterminated array', pos);
+        b = bytes[pos];
+      }
+    }
+
     final list = <dynamic>[];
-    if (bytes[_pos] == 0x5D) {
-      _pos++;
+    if (b == 0x5D) {
+      _pos = pos + 1;
       return list;
     }
+
     while (true) {
-      if (_pos >= len) _fail('Unterminated array');
-      list.add(_parseValue(nextDepth));
-      if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
-      if (_pos >= len) _fail('Unterminated array');
-      final sep = bytes[_pos];
+      final Object? item;
+      if (b == 0x7B) {
+        _pos = pos;
+        item = _parseObject(nextDepth);
+        pos = _pos;
+      } else if (b == 0x22) {
+        _pos = pos;
+        item = _parseString();
+        pos = _pos;
+      } else {
+        _pos = pos;
+        item = _parseValue(nextDepth);
+        pos = _pos;
+      }
+      list.add(item);
+
+      if (pos >= len) _failAt('Unterminated array', pos);
+      var sep = bytes[pos];
+      if (sep <= 0x20) {
+        if (sep == 0x0A) {
+          pos++;
+          if (pos >= len) _failAt('Unterminated array', pos);
+          sep = bytes[pos];
+        }
+        while (sep == 0x20 || sep == 0x0A || sep == 0x0D || sep == 0x09) {
+          pos++;
+          if (pos >= len) _failAt('Unterminated array', pos);
+          sep = bytes[pos];
+        }
+      }
+
       if (sep == 0x2C) {
-        _pos++;
-        if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+        pos++;
+        if (pos >= len) _failAt('Unterminated array', pos);
+        b = bytes[pos];
+        if (b <= 0x20) {
+          if (b == 0x0A) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated array', pos);
+            b = bytes[pos];
+          }
+          if (b == 0x20 && bd != null) {
+            final end4 = len - 4;
+            while (pos <= end4 && bd.getUint32(pos, Endian.little) == 0x20202020) {
+              pos += 4;
+            }
+            if (pos >= len) _failAt('Unterminated array', pos);
+            b = bytes[pos];
+          }
+          while (b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated array', pos);
+            b = bytes[pos];
+          }
+        }
         continue;
       }
       if (sep == 0x5D) {
-        _pos++;
+        _pos = pos + 1;
         return list;
       }
-      _fail('Expected "," or "]" in array');
+      _failAt('Expected "," or "]" in array', pos);
     }
   }
 
@@ -1121,6 +1245,7 @@ final class KochReader {
     return _parseStringSlow(start, pos);
   }
 
+  @pragma('vm:prefer-inline')
   String _parseString() {
     final bytes = _bytes;
     final len = _len;

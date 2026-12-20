@@ -97,49 +97,58 @@ final class StringJsonDecoder {
     final src = _src;
     final len = _len;
     var pos = _pos + 1; // consume '{'
-    while (pos < len) {
-      final c = src.codeUnitAt(pos);
-      if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
-      pos++;
-    }
     if (pos >= len) _failAt('Unterminated object', pos);
+    var c = src.codeUnitAt(pos);
+    if (c <= 0x20) {
+      do {
+        if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+        pos++;
+        if (pos >= len) _failAt('Unterminated object', pos);
+        c = src.codeUnitAt(pos);
+      } while (c <= 0x20);
+    }
 
     final map = <String, dynamic>{};
-    if (src.codeUnitAt(pos) == 0x7D) {
+    if (c == 0x7D) {
       _pos = pos + 1;
       return map;
     }
 
     while (true) {
-      if (pos >= len || src.codeUnitAt(pos) != 0x22) {
+      if (c != 0x22) {
         _failAt('Expected property name string', pos);
       }
       _pos = pos;
       final key = supportsPackedKeyCache ? _parseKey() : _parseString();
       pos = _pos;
 
-      if (pos < len && src.codeUnitAt(pos) <= 0x20) {
-        while (pos < len) {
-          final c = src.codeUnitAt(pos);
-          if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+      if (pos >= len) _failAt('Expected ":" after property name', pos);
+      c = src.codeUnitAt(pos);
+      if (c != 0x3A) {
+        while (c == 0x20 || c == 0x0A || c == 0x0D || c == 0x09) {
           pos++;
+          if (pos >= len) _failAt('Expected ":" after property name', pos);
+          c = src.codeUnitAt(pos);
         }
-      }
-      if (pos >= len || src.codeUnitAt(pos) != 0x3A) {
-        _failAt('Expected ":" after property name', pos);
+        if (c != 0x3A) _failAt('Expected ":" after property name', pos);
       }
       pos++; // consume ':'
 
-      if (pos < len && src.codeUnitAt(pos) <= 0x20) {
-        while (pos < len) {
-          final c = src.codeUnitAt(pos);
-          if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+      if (pos >= len) _failAt('Expected value after ":"', pos);
+      var vc = src.codeUnitAt(pos);
+      if (vc <= 0x20) {
+        if (vc == 0x20) {
           pos++;
+          if (pos >= len) _failAt('Expected value after ":"', pos);
+          vc = src.codeUnitAt(pos);
+        }
+        while (vc == 0x20 || vc == 0x0A || vc == 0x0D || vc == 0x09) {
+          pos++;
+          if (pos >= len) _failAt('Expected value after ":"', pos);
+          vc = src.codeUnitAt(pos);
         }
       }
-      if (pos >= len) _failAt('Expected value after ":"', pos);
 
-      final vc = src.codeUnitAt(pos);
       final Object? value;
       if (vc == 0x22) {
         _pos = pos;
@@ -160,6 +169,38 @@ final class StringJsonDecoder {
           if (nc == 0x2C || nc == 0x7D || nc == 0x20 || nc == 0x0A || nc == 0x0D || nc == 0x09) {
             value = v;
             pos = p;
+          } else if (nc == 0x2E && p - pos <= 14 && p + 1 < len) {
+            var fp = p + 1;
+            final d0 = src.codeUnitAt(fp) ^ 0x30;
+            if (d0 <= 9) {
+              v = v * 10 + d0;
+              fp++;
+              final fracEnd = pos + 16 < len ? pos + 16 : len;
+              while (fp < fracEnd) {
+                final d = src.codeUnitAt(fp) ^ 0x30;
+                if (d > 9) break;
+                v = v * 10 + d;
+                fp++;
+              }
+              if (fp >= len) {
+                value = v.toDouble() / pow10Table[fp - p - 1];
+                pos = fp;
+              } else {
+                final tc = src.codeUnitAt(fp);
+                if (tc == 0x2C || tc == 0x7D || tc == 0x20 || tc == 0x0A || tc == 0x0D || tc == 0x09) {
+                  value = v.toDouble() / pow10Table[fp - p - 1];
+                  pos = fp;
+                } else {
+                  _pos = pos;
+                  value = _parseNumber();
+                  pos = _pos;
+                }
+              }
+            } else {
+              _pos = pos;
+              value = _parseNumber();
+              pos = _pos;
+            }
           } else {
             _pos = pos;
             value = _parseNumber();
@@ -217,23 +258,36 @@ final class StringJsonDecoder {
 
       map[key] = value;
 
-      if (pos < len && src.codeUnitAt(pos) <= 0x20) {
-        while (pos < len) {
-          final c = src.codeUnitAt(pos);
-          if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
-          pos++;
-        }
-      }
       if (pos >= len) _failAt('Unterminated object', pos);
+      var sep = src.codeUnitAt(pos);
+      if (sep <= 0x20) {
+        do {
+          if (sep != 0x20 && sep != 0x0A && sep != 0x0D && sep != 0x09) break;
+          pos++;
+          if (pos >= len) _failAt('Unterminated object', pos);
+          sep = src.codeUnitAt(pos);
+        } while (sep <= 0x20);
+      }
 
-      final sep = src.codeUnitAt(pos);
       if (sep == 0x2C) {
         pos++;
-        if (pos < len && src.codeUnitAt(pos) <= 0x20) {
-          while (pos < len) {
-            final c = src.codeUnitAt(pos);
-            if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+        if (pos >= len) _failAt('Unterminated object', pos);
+        c = src.codeUnitAt(pos);
+        if (c <= 0x20) {
+          if (c == 0x0A) {
             pos++;
+            if (pos >= len) _failAt('Unterminated object', pos);
+            c = src.codeUnitAt(pos);
+          }
+          while (c == 0x20) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated object', pos);
+            c = src.codeUnitAt(pos);
+          }
+          while (c == 0x20 || c == 0x0A || c == 0x0D || c == 0x09) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated object', pos);
+            c = src.codeUnitAt(pos);
           }
         }
         continue;
@@ -251,36 +305,82 @@ final class StringJsonDecoder {
     if (nextDepth > maxDepth) {
       _fail('Maximum nesting depth ($maxDepth) exceeded');
     }
-    _pos++;
     final src = _src;
     final len = _len;
-    if (_pos < len && src.codeUnitAt(_pos) <= 0x20) _skipWhitespace();
-    if (_pos >= len) _fail('Unterminated array');
+    var pos = _pos + 1; // consume '['
+    if (pos >= len) _failAt('Unterminated array', pos);
+    var c = src.codeUnitAt(pos);
+    if (c <= 0x20) {
+      do {
+        if (c != 0x20 && c != 0x0A && c != 0x0D && c != 0x09) break;
+        pos++;
+        if (pos >= len) _failAt('Unterminated array', pos);
+        c = src.codeUnitAt(pos);
+      } while (c <= 0x20);
+    }
 
     final list = <dynamic>[];
-    if (src.codeUnitAt(_pos) == 0x5D) {
-      _pos++;
+    if (c == 0x5D) {
+      _pos = pos + 1;
       return list;
     }
 
     while (true) {
-      if (_pos >= len) _fail('Unterminated array');
-      list.add(_parseValue(nextDepth));
+      final Object? item;
+      if (c == 0x7B) {
+        _pos = pos;
+        item = _parseObject(nextDepth);
+        pos = _pos;
+      } else if (c == 0x22) {
+        _pos = pos;
+        item = _parseString();
+        pos = _pos;
+      } else {
+        _pos = pos;
+        item = _parseValue(nextDepth);
+        pos = _pos;
+      }
+      list.add(item);
 
-      if (_pos < len && src.codeUnitAt(_pos) <= 0x20) _skipWhitespace();
-      if (_pos >= len) _fail('Unterminated array');
+      if (pos >= len) _failAt('Unterminated array', pos);
+      var sep = src.codeUnitAt(pos);
+      if (sep <= 0x20) {
+        do {
+          if (sep != 0x20 && sep != 0x0A && sep != 0x0D && sep != 0x09) break;
+          pos++;
+          if (pos >= len) _failAt('Unterminated array', pos);
+          sep = src.codeUnitAt(pos);
+        } while (sep <= 0x20);
+      }
 
-      final sep = src.codeUnitAt(_pos);
       if (sep == 0x2C) {
-        _pos++;
-        if (_pos < len && src.codeUnitAt(_pos) <= 0x20) _skipWhitespace();
+        pos++;
+        if (pos >= len) _failAt('Unterminated array', pos);
+        c = src.codeUnitAt(pos);
+        if (c <= 0x20) {
+          if (c == 0x0A) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated array', pos);
+            c = src.codeUnitAt(pos);
+          }
+          while (c == 0x20) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated array', pos);
+            c = src.codeUnitAt(pos);
+          }
+          while (c == 0x20 || c == 0x0A || c == 0x0D || c == 0x09) {
+            pos++;
+            if (pos >= len) _failAt('Unterminated array', pos);
+            c = src.codeUnitAt(pos);
+          }
+        }
         continue;
       }
       if (sep == 0x5D) {
-        _pos++;
+        _pos = pos + 1;
         return list;
       }
-      _fail('Expected "," or "]" in array');
+      _failAt('Expected "," or "]" in array', pos);
     }
   }
 
@@ -336,7 +436,6 @@ final class StringJsonDecoder {
   String _parseCachedString(StringKeyCache cache) {
     final src = _src;
     final len = _len;
-    final lut = asciiStringStopLut;
     final start = _pos + 1;
     var pos = start;
 
@@ -345,22 +444,16 @@ final class StringJsonDecoder {
     var w1 = 0;
     while (pos < end1) {
       final c = src.codeUnitAt(pos);
-      if (c < 128) {
-        final cls = lut[c];
-        if (cls == 0) {
-          w1 = (w1 << 7) | c;
-          pos++;
-          continue;
-        }
-        if (cls == 1) {
-          _pos = pos + 1;
-          final keyLen = pos - start;
-          if (keyLen == 0) return '';
-          return cache.lookupOrInsert1(w1, keyLen, src, start, pos);
-        }
-        return _parseStringSlow(start, pos);
+      if (c == 0x22) {
+        _pos = pos + 1;
+        final keyLen = pos - start;
+        if (keyLen == 0) return '';
+        return cache.lookupOrInsert1(w1, keyLen, src, start, pos);
       }
-      return _parseStringFrom(start, pos + 1);
+      if (c >= 128) return _parseStringFrom(start, pos + 1);
+      if (c == 0x5C || c < 0x20) return _parseStringSlow(start, pos);
+      w1 = (w1 << 7) | c;
+      pos++;
     }
 
     if (pos < len && src.codeUnitAt(pos) == 0x22) {
@@ -373,20 +466,14 @@ final class StringJsonDecoder {
     var w2 = 0;
     while (pos < end2) {
       final c = src.codeUnitAt(pos);
-      if (c < 128) {
-        final cls = lut[c];
-        if (cls == 0) {
-          w2 = (w2 << 7) | c;
-          pos++;
-          continue;
-        }
-        if (cls == 1) {
-          _pos = pos + 1;
-          return cache.lookupOrInsert2(w1, w2, pos - start, src, start, pos);
-        }
-        return _parseStringSlow(start, pos);
+      if (c == 0x22) {
+        _pos = pos + 1;
+        return cache.lookupOrInsert2(w1, w2, pos - start, src, start, pos);
       }
-      return _parseStringFrom(start, pos + 1);
+      if (c >= 128) return _parseStringFrom(start, pos + 1);
+      if (c == 0x5C || c < 0x20) return _parseStringSlow(start, pos);
+      w2 = (w2 << 7) | c;
+      pos++;
     }
 
     if (pos < len && src.codeUnitAt(pos) == 0x22) {
@@ -394,37 +481,19 @@ final class StringJsonDecoder {
       return cache.lookupOrInsert2(w1, w2, 16, src, start, pos);
     }
 
-    // Scan remaining chars of 17+ char strings using 4-way unrolled ASCII LUT.
-    final end4 = len - 4;
+    // Scan remaining chars of 17+ char keys with zero LUT loads.
     while (pos < len) {
-      while (pos <= end4) {
-        final c0 = src.codeUnitAt(pos);
-        final c1 = src.codeUnitAt(pos + 1);
-        final c2 = src.codeUnitAt(pos + 2);
-        final c3 = src.codeUnitAt(pos + 3);
-        if ((c0 | c1 | c2 | c3) < 128 &&
-            (lut[c0] | lut[c1] | lut[c2] | lut[c3]) == 0) {
-          pos += 4;
-          continue;
+      final c = src.codeUnitAt(pos);
+      if (c == 0x22) {
+        _pos = pos + 1;
+        final keyLen = pos - start;
+        if (keyLen <= 40) {
+          return cache.lookupOrInsertLong(w1, w2, keyLen, src, start, pos);
         }
-        break;
+        return src.substring(start, pos);
       }
-      while (pos < len) {
-        final c = src.codeUnitAt(pos);
-        if (c < 128 && lut[c] != 0) {
-          if (c == 0x22) {
-            _pos = pos + 1;
-            final keyLen = pos - start;
-            if (keyLen <= 40) {
-              return cache.lookupOrInsertLong(w1, w2, keyLen, src, start, pos);
-            }
-            return src.substring(start, pos);
-          }
-          return _parseStringSlow(start, pos);
-        }
-        pos++;
-        if (c >= 128 && pos <= end4) break;
-      }
+      if (c == 0x5C || c < 0x20) return _parseStringSlow(start, pos);
+      pos++;
     }
     _failAt('Unterminated string', pos);
   }
@@ -432,33 +501,14 @@ final class StringJsonDecoder {
   String _parseStringFrom(int start, int pos) {
     final src = _src;
     final len = _len;
-    final lut = asciiStringStopLut;
-    final end4 = len - 4;
     while (pos < len) {
-      while (pos <= end4) {
-        final c0 = src.codeUnitAt(pos);
-        final c1 = src.codeUnitAt(pos + 1);
-        final c2 = src.codeUnitAt(pos + 2);
-        final c3 = src.codeUnitAt(pos + 3);
-        if ((c0 | c1 | c2 | c3) < 128 &&
-            (lut[c0] | lut[c1] | lut[c2] | lut[c3]) == 0) {
-          pos += 4;
-          continue;
-        }
-        break;
+      final c = src.codeUnitAt(pos);
+      if (c == 0x22) {
+        _pos = pos + 1;
+        return pos == start ? '' : src.substring(start, pos);
       }
-      while (pos < len) {
-        final c = src.codeUnitAt(pos);
-        if (c < 128 && lut[c] != 0) {
-          if (c == 0x22) {
-            _pos = pos + 1;
-            return pos == start ? '' : src.substring(start, pos);
-          }
-          return _parseStringSlow(start, pos);
-        }
-        pos++;
-        if (c >= 128 && pos <= end4) break;
-      }
+      if (c == 0x5C || c < 0x20) return _parseStringSlow(start, pos);
+      pos++;
     }
     _failAt('Unterminated string', pos);
   }
@@ -559,11 +609,10 @@ final class StringJsonDecoder {
 
       // Scan full unescaped run first, then grow scratch once and copy tightly.
       final runStart = pos;
-      final lut = asciiStringStopLut;
       pos++;
       while (pos < len) {
         final ch = src.codeUnitAt(pos);
-        if (ch < 128 && lut[ch] != 0) break;
+        if (ch == 0x22 || ch == 0x5C || ch < 0x20) break;
         pos++;
       }
       final runLen = pos - runStart;
@@ -617,27 +666,12 @@ final class StringJsonDecoder {
   String _parseStringSlowChunkedContinue(int pos) {
     final src = _src;
     final len = _len;
-    final end4 = len - 4;
     final buf = _buf;
-    final lut = asciiStringStopLut;
     var chunkStart = pos;
 
     while (pos < len) {
-      while (pos <= end4) {
-        final c0 = src.codeUnitAt(pos);
-        final c1 = src.codeUnitAt(pos + 1);
-        final c2 = src.codeUnitAt(pos + 2);
-        final c3 = src.codeUnitAt(pos + 3);
-        if ((c0 | c1 | c2 | c3) < 128 &&
-            (lut[c0] | lut[c1] | lut[c2] | lut[c3]) == 0) {
-          pos += 4;
-          continue;
-        }
-        break;
-      }
-      if (pos >= len) break;
       final c = src.codeUnitAt(pos);
-      if (c >= 128 || lut[c] == 0) {
+      if (c != 0x22 && c != 0x5C && c >= 0x20) {
         pos++;
         continue;
       }
