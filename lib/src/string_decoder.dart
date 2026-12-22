@@ -501,6 +501,22 @@ final class StringJsonDecoder {
   String _parseStringFrom(int start, int pos) {
     final src = _src;
     final len = _len;
+    final end2 = len - 2;
+    while (pos <= end2) {
+      final c0 = src.codeUnitAt(pos);
+      if (c0 == 0x22) {
+        _pos = pos + 1;
+        return pos == start ? '' : src.substring(start, pos);
+      }
+      if (c0 == 0x5C || c0 < 0x20) return _parseStringSlow(start, pos);
+      final c1 = src.codeUnitAt(pos + 1);
+      if (c1 == 0x22) {
+        _pos = pos + 2;
+        return src.substring(start, pos + 1);
+      }
+      if (c1 == 0x5C || c1 < 0x20) return _parseStringSlow(start, pos + 1);
+      pos += 2;
+    }
     while (pos < len) {
       final c = src.codeUnitAt(pos);
       if (c == 0x22) {

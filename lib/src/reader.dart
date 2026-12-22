@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'key_set.dart';
 import 'platform_stub.dart' if (dart.library.io) 'platform_vm.dart';
 import 'tables.dart';
 
@@ -87,6 +88,7 @@ final class KochReader {
 
   Uint8List _scratch8 = Uint8List(256);
   Uint16List _scratch16 = Uint16List(256);
+  Float64List _f64Scratch = Float64List(64);
   final ByteData _floatBits = ByteData(8);
   final KeyCache _keyCache = KeyCache();
 
@@ -135,6 +137,9 @@ final class KochReader {
     _pos = 0;
     _len = 0;
     _depth = 0;
+    if (_f64Scratch.length > 65536) {
+      _f64Scratch = Float64List(64);
+    }
   }
 
   /// Verifies that no containers remain open and only JSON whitespace follows.
@@ -142,6 +147,27 @@ final class KochReader {
     if (_depth != 0) _fail('Unclosed container at end of input');
     if (_pos < _len && _bytes[_pos] <= 0x20) _skipWhitespace();
     if (_pos != _len) _fail('Unexpected trailing character');
+  }
+
+  /// Advances past any JSON whitespace at root level and returns `true` if
+  /// another JSON value is available in the buffer.
+  ///
+  /// Useful for iterating NDJSON (JSON Lines) or whitespace-delimited JSON
+  /// sequences with a single [KochReader]:
+  ///
+  /// ```dart
+  /// final reader = KochReader(ndjsonBytes);
+  /// while (reader.hasNext()) {
+  ///   reader.beginObject();
+  ///   // ...
+  /// }
+  /// ```
+  ///
+  /// Throws a [FormatException] if called while a container is still open.
+  bool hasNext() {
+    if (_depth != 0) _fail('Unclosed container before next document');
+    if (_pos < _len && _bytes[_pos] <= 0x20) _skipWhitespace();
+    return _pos < _len;
   }
 
   /// Peeks the [JsonToken] at the current cursor position without consuming it.
@@ -238,6 +264,70 @@ final class KochReader {
     if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
     if (_pos >= len) _fail('Expected value after ":"');
     return key;
+  }
+
+  /// Advances to the next property in the current object and matches its key
+  /// directly against [keys] without allocating or interning a [String],
+  /// consuming `:` so the cursor sits at the property's value.
+  ///
+  /// Returns the 0-based index of the matched key in [keys],
+  /// [KochKeySet.unknown] (`-2`) if the key is not in [keys] (its value must
+  /// still be read or skipped with [skipValue]), or [KochKeySet.end] (`-1`)
+  /// after consuming the closing `}`.
+  @pragma('vm:prefer-inline')
+  int nextKeyId(KochKeySet keys) {
+    if (_depth == 0 || (_stack[_depth - 1] & 1) == 0) {
+      _fail('Not inside a JSON object');
+    }
+    final bytes = _bytes;
+    final len = _len;
+    if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+    if (_pos >= len) _fail('Unterminated object');
+
+    final state = _stack[_depth - 1];
+    final b = bytes[_pos];
+    if (state == _stateObjectFirst) {
+      if (b == 0x7D) {
+        _pos++;
+        _depth--;
+        return KochKeySet.end;
+      }
+      _stack[_depth - 1] = _stateObjectNext;
+    } else {
+      if (b == 0x7D) {
+        _pos++;
+        _depth--;
+        return KochKeySet.end;
+      }
+      if (b != 0x2C) _fail('Expected "," or "}" in object');
+      _pos++;
+      if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+    }
+
+    if (_pos >= len || bytes[_pos] != 0x22) {
+      _fail('Expected property name string');
+    }
+
+    final start = _pos + 1;
+    final bd = _byteData;
+    final end = scanAsciiString(bytes, bd, start, len);
+    final int id;
+    if (end < len && bytes[end] == 0x22) {
+      _pos = end + 1;
+      id = keys.matchAscii(bytes, bd, start, end, len);
+    } else {
+      final decoded = _parseStringSlow(start, end);
+      id = keys.lookupString(decoded);
+    }
+
+    if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+    if (_pos >= len || bytes[_pos] != 0x3A) {
+      _fail('Expected ":" after property name');
+    }
+    _pos++;
+    if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+    if (_pos >= len) _fail('Expected value after ":"');
+    return id;
   }
 
   /// Consumes `[` and enters an array. Iterate elements with [nextElement].
@@ -510,6 +600,97 @@ final class KochReader {
 
   /// Reads a strict RFC 8259 number as `int` or `double` (matching `dart:convert`).
   num readNum() => _parseNumber();
+
+  /// Reads a JSON array of numbers directly into an unboxed [Float64List].
+  ///
+  /// Avoids per-element `double` heap boxing compared to decoding into a
+  /// `List<dynamic>`. Throws a [FormatException] if the token is not a valid
+  /// array of RFC 8259 numbers or exceeds [maxDepth].
+  Float64List readDoubleList() {
+    final bytes = _bytes;
+    final len = _len;
+    if (_pos >= len || bytes[_pos] != 0x5B) _fail('Expected "["');
+    if (_depth >= maxDepth) {
+      _fail('Maximum nesting depth ($maxDepth) exceeded');
+    }
+    _pos++;
+    if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+    if (_pos >= len) _fail('Unterminated array');
+    if (bytes[_pos] == 0x5D) {
+      _pos++;
+      return Float64List(0);
+    }
+
+    var buf = _f64Scratch;
+    var cap = buf.length;
+    var count = 0;
+    while (true) {
+      final v = readDouble();
+      if (count == cap) {
+        final next = Float64List(cap << 1);
+        next.setRange(0, count, buf);
+        buf = next;
+        _f64Scratch = next;
+        cap = next.length;
+      }
+      buf[count++] = v;
+
+      if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+      if (_pos >= len) _fail('Unterminated array');
+      final sep = bytes[_pos];
+      if (sep == 0x2C) {
+        _pos++;
+        if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+        continue;
+      }
+      if (sep == 0x5D) {
+        _pos++;
+        final out = Float64List(count);
+        out.setRange(0, count, buf);
+        return out;
+      }
+      _fail('Expected "," or "]" in array');
+    }
+  }
+
+  /// Reads a JSON array of integers directly into a typed `List<int>`.
+  ///
+  /// Throws a [FormatException] if the token is not a valid array of RFC 8259
+  /// integers, contains floating-point numbers, overflows Dart's `int` range,
+  /// or exceeds [maxDepth].
+  List<int> readIntList() {
+    final bytes = _bytes;
+    final len = _len;
+    if (_pos >= len || bytes[_pos] != 0x5B) _fail('Expected "["');
+    if (_depth >= maxDepth) {
+      _fail('Maximum nesting depth ($maxDepth) exceeded');
+    }
+    _pos++;
+    if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+    if (_pos >= len) _fail('Unterminated array');
+    final list = <int>[];
+    if (bytes[_pos] == 0x5D) {
+      _pos++;
+      return list;
+    }
+
+    while (true) {
+      list.add(readInt());
+      if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+      if (_pos >= len) _fail('Unterminated array');
+      final sep = bytes[_pos];
+      if (sep == 0x2C) {
+        _pos++;
+        if (_pos < len && bytes[_pos] <= 0x20) _skipWhitespace();
+        continue;
+      }
+      if (sep == 0x5D) {
+        _pos++;
+        return list;
+      }
+      _fail('Expected "," or "]" in array');
+    }
+  }
 
   /// Decodes the current value (and any nested containers) into standard Dart
   /// values (`Map`, `List`, `String`, `num`, `bool`, `null`).

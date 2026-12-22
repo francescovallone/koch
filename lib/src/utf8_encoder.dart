@@ -8,22 +8,6 @@ import 'tables.dart';
 // non-zero = needs escaping or UTF-8 multi-byte encoding
 final Uint8List _encodeAsciiLut = asciiStringStopLut;
 
-const List<int> _hexDigits = [
-  0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
-  0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
-];
-
-final Uint8List _digitPairs = _buildDigitPairs();
-
-Uint8List _buildDigitPairs() {
-  final t = Uint8List(200);
-  for (var i = 0; i < 100; i++) {
-    t[i * 2] = 0x30 + (i ~/ 10);
-    t[i * 2 + 1] = 0x30 + (i % 10);
-  }
-  return t;
-}
-
 /// Fast pure-Dart JSON-to-UTF-8 encoder directly interchangeable with
 /// `json.encoder.fuse(utf8.encoder)` and [JsonUtf8Encoder].
 ///
@@ -272,8 +256,8 @@ final class KochEncoder extends Converter<Object?, List<int>> {
     }
     if (value < 100) {
       final pair = value * 2;
-      b[p] = _digitPairs[pair];
-      b[p + 1] = _digitPairs[pair + 1];
+      b[p] = digitPairs[pair];
+      b[p + 1] = digitPairs[pair + 1];
       _pos = p + 2;
       return;
     }
@@ -285,13 +269,13 @@ final class KochEncoder extends Converter<Object?, List<int>> {
       final q = v ~/ 100;
       final r = (v - q * 100) * 2;
       v = q;
-      b[--cursor] = _digitPairs[r + 1];
-      b[--cursor] = _digitPairs[r];
+      b[--cursor] = digitPairs[r + 1];
+      b[--cursor] = digitPairs[r];
     }
     if (v >= 10) {
       final r = v * 2;
-      b[--cursor] = _digitPairs[r + 1];
-      b[--cursor] = _digitPairs[r];
+      b[--cursor] = digitPairs[r + 1];
+      b[--cursor] = digitPairs[r];
     } else {
       b[--cursor] = 0x30 + v;
     }
@@ -308,7 +292,7 @@ final class KochEncoder extends Converter<Object?, List<int>> {
       throw JsonUnsupportedObjectError(value);
     }
     _ensure(32);
-    final nextPos = writeDoubleRyu(value, _buf, _pos, _floatBits, _digitPairs);
+    final nextPos = writeDoubleRyu(value, _buf, _pos, _floatBits, digitPairs);
     if (nextPos >= 0) {
       _pos = nextPos;
       return;
@@ -454,8 +438,8 @@ final class KochEncoder extends Converter<Object?, List<int>> {
               b[p++] = 0x75;
               b[p++] = 0x30;
               b[p++] = 0x30;
-              b[p++] = _hexDigits[c >> 4];
-              b[p++] = _hexDigits[c & 0x0F];
+              b[p++] = hexDigits[c >> 4];
+              b[p++] = hexDigits[c & 0x0F];
           }
           i++;
         } else if (c < 0x800) {
@@ -477,18 +461,18 @@ final class KochEncoder extends Converter<Object?, List<int>> {
           }
           b[p++] = 0x5C;
           b[p++] = 0x75;
-          b[p++] = _hexDigits[(c >> 12) & 0xF];
-          b[p++] = _hexDigits[(c >> 8) & 0xF];
-          b[p++] = _hexDigits[(c >> 4) & 0xF];
-          b[p++] = _hexDigits[c & 0xF];
+          b[p++] = hexDigits[(c >> 12) & 0xF];
+          b[p++] = hexDigits[(c >> 8) & 0xF];
+          b[p++] = hexDigits[(c >> 4) & 0xF];
+          b[p++] = hexDigits[c & 0xF];
           i++;
         } else if (c >= 0xDC00 && c <= 0xDFFF) {
           b[p++] = 0x5C;
           b[p++] = 0x75;
-          b[p++] = _hexDigits[(c >> 12) & 0xF];
-          b[p++] = _hexDigits[(c >> 8) & 0xF];
-          b[p++] = _hexDigits[(c >> 4) & 0xF];
-          b[p++] = _hexDigits[c & 0xF];
+          b[p++] = hexDigits[(c >> 12) & 0xF];
+          b[p++] = hexDigits[(c >> 8) & 0xF];
+          b[p++] = hexDigits[(c >> 4) & 0xF];
+          b[p++] = hexDigits[c & 0xF];
           i++;
         } else {
           b[p++] = 0xE0 | (c >> 12);

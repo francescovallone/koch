@@ -1,12 +1,16 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'src/ndjson.dart';
 import 'src/utf8_decoder.dart';
 
+export 'src/key_set.dart' show KochKeySet;
+export 'src/ndjson.dart' show KochNdjsonDecoder;
 export 'src/reader.dart' show JsonToken, KochReader;
 export 'src/utf8_decoder.dart'
     show KochCodec, KochDecoder, KochStringCodec, KochStringDecoder;
 export 'src/utf8_encoder.dart' show KochEncoder;
+export 'src/writer.dart' show KochWriter;
 
 /// Default UTF-8 JSON codec, drop-in interchangeable with `json.fuse(utf8)`.
 ///
@@ -25,6 +29,12 @@ final KochCodec koch = KochCodec();
 /// `kochString.decoder` is a `Converter<String, Object?>` interchangeable with
 /// `json.decoder`.
 final KochStringCodec kochString = KochStringCodec();
+
+/// Default stateless NDJSON (JSON Lines) streaming decoder.
+///
+/// Safe to reuse across concurrent `Stream<List<int>>.transform(kochNdjson)`
+/// pipelines.
+const KochNdjsonDecoder kochNdjson = KochNdjsonDecoder();
 
 /// Decodes a UTF-8 JSON [Uint8List] into standard Dart values (`Map<String, dynamic>`,
 /// `List<dynamic>`, `String`, `int`, `double`, `bool`, or `null`).

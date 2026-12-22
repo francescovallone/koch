@@ -22,6 +22,24 @@ final Int8List hexLut = _buildHexLut();
 // 0 for invalid escape, otherwise the resulting ASCII code unit.
 final Uint8List escapeLut = _buildEscapeLut();
 
+// Lowercase ASCII hex digits '0'..'f'.
+const List<int> hexDigits = [
+  0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+  0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+];
+
+// Two-digit ASCII decimal pairs '00'..'99' (200 bytes) for fast integer encoding.
+final Uint8List digitPairs = _buildDigitPairs();
+
+Uint8List _buildDigitPairs() {
+  final t = Uint8List(200);
+  for (var i = 0; i < 100; i++) {
+    t[i * 2] = 0x30 + (i ~/ 10);
+    t[i * 2 + 1] = 0x30 + (i % 10);
+  }
+  return t;
+}
+
 Uint8List _buildStringStopLut() {
   final lut = Uint8List(256);
   for (var i = 0; i < 0x20; i++) {

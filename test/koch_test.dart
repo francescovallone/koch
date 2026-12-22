@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:koch/koch.dart';
@@ -550,6 +551,411 @@ void main() {
       expect(() => kochEnc.convert(double.negativeInfinity), throwsA(isA<JsonUnsupportedObjectError>()));
       expect(() => kochEnc.convert({1: 'a'}), throwsA(isA<JsonUnsupportedObjectError>()));
       expect(() => kochEnc.convert(Object()), throwsA(isA<JsonUnsupportedObjectError>()));
+    });
+  });
+
+  group('KochKeySet and typed list readers', () {
+    test('nextKeyId matches 0..40+ byte keys, escapes, UTF-8, and unknown keys', () {
+      final keys = KochKeySet([
+        '',
+        'a',
+        'id',
+        'type',
+        'status',
+        'created_at',
+        'twelve_bytes',
+        'thirteen_byte',
+        'prefix_1_AAAA_tail',
+        'prefix_1_BBBB_tail', // same first-8 & last-4 bytes, different middle!
+        'café',
+      ]);
+
+      expect(keys.length, equals(11));
+      expect(keys[2], equals('id'));
+      expect(() => KochKeySet(['dup', 'dup']), throwsArgumentError);
+
+      final payload = jsonEncode({
+        '': 0,
+        'a': 1,
+        'id': 2,
+        'type': 3,
+        'status': 4,
+        'created_at': 5,
+        'twelve_bytes': 6,
+        'thirteen_byte': 7,
+        'prefix_1_AAAA_tail': 8,
+        'prefix_1_BBBB_tail': 9,
+        'café': 10,
+        'unknown_key': {'nested': [1, 2, 3]},
+        'prefix_1_CCCC_tail': 999, // same prefix/suffix, not in key set!
+      });
+      // Pad with trailing spaces so we test both _byteData == null and != null.
+      for (final padded in [payload, '$payload${' ' * 300}']) {
+        final r = KochReader(Uint8List.fromList(utf8.encode(padded)));
+        final seen = <int, int>{};
+        var unknownCount = 0;
+        r.beginObject();
+        for (int id; (id = r.nextKeyId(keys)) != KochKeySet.end;) {
+          if (id == KochKeySet.unknown) {
+            unknownCount++;
+            r.skipValue();
+          } else {
+            seen[id] = r.readInt();
+          }
+        }
+        r.expectEnd();
+        expect(unknownCount, equals(2));
+        for (var i = 0; i < 11; i++) {
+          expect(seen[i], equals(i));
+        }
+      }
+
+      // Escaped ASCII key `\u0069d` must still match `id` (index 2).
+      final escapedBytes = Uint8List.fromList(utf8.encode(r'{"\u0069d":42}'));
+      final r2 = KochReader(escapedBytes);
+      r2.beginObject();
+      expect(r2.nextKeyId(keys), equals(2));
+      expect(r2.readInt(), equals(42));
+      expect(r2.nextKeyId(keys), equals(KochKeySet.end));
+      r2.expectEnd();
+
+      // Empty object and empty key set.
+      final emptyKeys = KochKeySet([]);
+      final r3 = KochReader(Uint8List.fromList(utf8.encode('{}')));
+      r3.beginObject();
+      expect(r3.nextKeyId(emptyKeys), equals(KochKeySet.end));
+      r3.expectEnd();
+    });
+
+    test('readDoubleList and readIntList parse typed arrays strictly', () {
+      final r = KochReader();
+
+      // Empty arrays
+      r.reset(Uint8List.fromList(utf8.encode('[]')));
+      expect(r.readDoubleList(), isEmpty);
+      r.reset(Uint8List.fromList(utf8.encode(' [ ] ')));
+      expect(r.readIntList(), isEmpty);
+
+      // Large Float64List (> 64 elements to exercise scratch growth)
+      final expectedDoubles = List<double>.generate(
+        200,
+        (i) => (i - 100) * 0.125 + 1e-6,
+      );
+      r.reset(Uint8List.fromList(utf8.encode(jsonEncode(expectedDoubles))));
+      final decodedDoubles = r.readDoubleList();
+      r.expectEnd();
+      expect(decodedDoubles, isA<Float64List>());
+      expect(decodedDoubles.length, equals(200));
+      for (var i = 0; i < 200; i++) {
+        expect(decodedDoubles[i], equals(expectedDoubles[i]));
+      }
+
+      // Ints inside readDoubleList
+      r.reset(Uint8List.fromList(utf8.encode('[0, -1, 42, 3.5, 1e2]')));
+      expect(r.readDoubleList(), equals([0.0, -1.0, 42.0, 3.5, 100.0]));
+
+      // Typed int list
+      final expectedInts = [-9223372036854775808, -1, 0, 7, 9223372036854775807];
+      r.reset(Uint8List.fromList(utf8.encode(jsonEncode(expectedInts))));
+      expect(r.readIntList(), equals(expectedInts));
+      r.expectEnd();
+
+      // Rejections
+      r.reset(Uint8List.fromList(utf8.encode('[1, 2.5]')));
+      expect(() => r.readIntList(), throwsFormatException);
+      r.reset(Uint8List.fromList(utf8.encode('[1, 2,]')));
+      expect(() => r.readDoubleList(), throwsFormatException);
+      r.reset(Uint8List.fromList(utf8.encode('["not_a_num"]')));
+      expect(() => r.readDoubleList(), throwsFormatException);
+      r.reset(Uint8List.fromList(utf8.encode('{}')));
+      expect(() => r.readIntList(), throwsFormatException);
+    });
+  });
+
+  group('KochWriter', () {
+    test('zero-Map writer matches JsonUtf8Encoder byte-for-byte', () {
+      final kId = KochWriter.encodeKey('id');
+      final kLong = KochWriter.encodeKey('a_long_key_exceeding_sixteen_bytes');
+      final kEsc = KochWriter.encodeKey('quote"key\n');
+
+      final w = KochWriter();
+      w
+        ..beginObject()
+        ..writeRawKey(kId)
+        ..writeInt(42)
+        ..writeStringField('name', 'Matteo "Koch"\nCafé 🚀')
+        ..writeDoubleField('amount', 19.99)
+        ..writeBoolField('active', true)
+        ..writeBoolField('archived', false)
+        ..writeNullField('note')
+        ..writeRawKey(kLong)
+        ..writeIntList([-9223372036854775808, 0, 99, 9223372036854775807])
+        ..writeKey('coords')
+        ..writeDoubleList(Float64List.fromList([-122.4194, 37.7749, -0.0]))
+        ..writeRawKey(kEsc)
+        ..beginArray()
+        ..writeNull()
+        ..writeBool(true)
+        ..writeString('hi')
+        ..writeValue({'nested': _CustomToJson(7)})
+        ..endArray()
+        ..endObject();
+
+      final viewLen = w.viewBytes().length;
+      final out = w.takeBytes();
+      expect(out.length, equals(viewLen));
+      expect(w.length, equals(0));
+      expect(w.depth, equals(0));
+
+      final expected = JsonUtf8Encoder().convert({
+        'id': 42,
+        'name': 'Matteo "Koch"\nCafé 🚀',
+        'amount': 19.99,
+        'active': true,
+        'archived': false,
+        'note': null,
+        'a_long_key_exceeding_sixteen_bytes': [
+          -9223372036854775808,
+          0,
+          99,
+          9223372036854775807,
+        ],
+        'coords': [-122.4194, 37.7749, -0.0],
+        'quote"key\n': [null, true, 'hi', {'nested': _CustomToJson(7)}],
+      });
+      expect(out, equals(expected));
+
+      // Round-trip typed arrays with KochReader
+      final r = KochReader(out);
+      r.beginObject();
+      for (String? k; (k = r.nextKey()) != null;) {
+        if (k == 'coords') {
+          expect(r.readDoubleList(), equals([-122.4194, 37.7749, -0.0]));
+        } else if (k == 'a_long_key_exceeding_sixteen_bytes') {
+          expect(
+            r.readIntList(),
+            equals([-9223372036854775808, 0, 99, 9223372036854775807]),
+          );
+        } else {
+          r.skipValue();
+        }
+      }
+      r.expectEnd();
+    });
+
+    test('enforces container state, non-finite doubles, and cycles', () {
+      final w = KochWriter();
+      expect(() => w.endObject(), throwsStateError);
+      expect(() => w.endArray(), throwsStateError);
+      expect(() => w.writeKey('k'), throwsStateError);
+
+      w.beginObject();
+      w.writeKey('k');
+      expect(() => w.endObject(), throwsStateError);
+      expect(() => w.writeKey('k2'), throwsStateError);
+      expect(() => w.takeBytes(), throwsStateError);
+      w.writeInt(1);
+      w.endObject();
+      expect(utf8.decode(w.takeBytes()), equals('{"k":1}'));
+
+      w.beginArray();
+      expect(() => w.writeKey('k'), throwsStateError);
+      expect(() => w.writeIntField('k', 1), throwsStateError);
+      w.endArray();
+      expect(utf8.decode(w.takeBytes()), equals('[]'));
+
+      expect(
+        () => KochWriter().writeDouble(double.nan),
+        throwsA(isA<JsonUnsupportedObjectError>()),
+      );
+
+      final cyclic = <Object?>[];
+      cyclic.add(cyclic);
+      expect(
+        () => KochWriter().writeValue(cyclic),
+        throwsA(isA<JsonCyclicError>()),
+      );
+    });
+  });
+
+  group('NDJSON and multi-document cursor', () {
+    test('KochReader.hasNext iterates whitespace-delimited and NDJSON streams', () {
+      final raw = Uint8List.fromList(utf8.encode(
+        '  {"id":1}\n{"id":2}\r\n\n  {"id":3}  [4,5]  "end"  ',
+      ));
+      final r = KochReader(raw);
+      final out = <Object?>[];
+      while (r.hasNext()) {
+        out.add(r.readValue());
+      }
+      r.expectEnd();
+      expect(out, equals([{'id': 1}, {'id': 2}, {'id': 3}, [4, 5], 'end']));
+
+      // Empty / whitespace-only buffer
+      r.reset(Uint8List.fromList(utf8.encode(' \r\n\t ')));
+      expect(r.hasNext(), isFalse);
+
+      // Calling hasNext inside an open container must fail
+      r.reset(Uint8List.fromList(utf8.encode('{"a":1}')));
+      r.beginObject();
+      expect(() => r.hasNext(), throwsFormatException);
+    });
+
+    test('KochNdjsonDecoder.decodeAll handles LF, CRLF, blank lines, and no trailing newline', () {
+      final bytes = Uint8List.fromList(utf8.encode(
+        '\n  \r\n{"a":1,"s":"café"}\r\n\n{"a":2,"s":"🚀"}\n  \t \n42',
+      ));
+      expect(
+        kochNdjson.decodeAll(bytes),
+        equals([
+          {'a': 1, 's': 'café'},
+          {'a': 2, 's': '🚀'},
+          42,
+        ]),
+      );
+
+      // Reject two JSON values on a single NDJSON line
+      expect(
+        () => kochNdjson.decodeAll(Uint8List.fromList(utf8.encode('{"a":1} {"b":2}\n'))),
+        throwsFormatException,
+      );
+      // Reject illegal control char on an otherwise blank line
+      expect(
+        () => kochNdjson.decodeAll(Uint8List.fromList([0x00, 0x0A])),
+        throwsFormatException,
+      );
+    });
+
+    test('Stream.transform(kochNdjson) decodes arbitrary chunk splits including split UTF-8', () async {
+      final lines = [
+        {'id': 1, 'text': 'hello 🌍 café 日本語'},
+        {'id': 2, 'vals': [1, 2.5, true, null]},
+        {'id': 3, 'text': 'no trailing newline'},
+      ];
+      final full = Uint8List.fromList(utf8.encode(
+        '${jsonEncode(lines[0])}\r\n\n${jsonEncode(lines[1])}\n   \n${jsonEncode(lines[2])}',
+      ));
+
+      // Split into tiny 3-byte chunks (guaranteed to split UTF-8 code points, keys, numbers, CRLF)
+      final tinyChunks = <List<int>>[];
+      for (var i = 0; i < full.length; i += 3) {
+        final end = i + 3 < full.length ? i + 3 : full.length;
+        tinyChunks.add(full.sublist(i, end));
+      }
+      // Include empty chunks and plain List<int> chunks too
+      tinyChunks.insert(0, const <int>[]);
+      tinyChunks.insert(2, List<int>.from(tinyChunks.removeAt(2)));
+
+      final decoded = await Stream<List<int>>.fromIterable(tinyChunks)
+          .transform(kochNdjson)
+          .toList();
+      expect(decoded, equals(lines));
+
+      // Stream error propagation on malformed NDJSON line
+      final badStream = Stream<List<int>>.fromIterable([
+        utf8.encode('{"ok":1}\n'),
+        utf8.encode('{"bad": tru}\n'),
+      ]);
+      await expectLater(
+        badStream.transform(kochNdjson).toList(),
+        throwsFormatException,
+      );
+    });
+  });
+
+  group('Adversarial truncation and deterministic fuzzing', () {
+    test('every prefix truncation throws FormatException (never RangeError)', () {
+      const samples = [
+        '{"a":[1,-2.5e+3,true,false,null,"hello \\"world\\" \\u00e9 \\ud83d\\ude80 café 日本語"],"b":{}}',
+        '{"k1":0,"k2":123456789012345678,"k3":-0.0005,"k4":"\\b\\f\\n\\r\\t\\\\\\/"}',
+      ];
+      final dec = KochDecoder();
+      final strDec = KochStringDecoder();
+      final reader = KochReader();
+
+      for (final sample in samples) {
+        final bytes = Uint8List.fromList(utf8.encode(sample));
+        for (var cut = 0; cut < bytes.length; cut++) {
+          final prefix = bytes.sublist(0, cut);
+          expect(
+            () => dec.decodeBytes(prefix),
+            throwsFormatException,
+            reason: 'Bytes truncation at $cut did not throw FormatException',
+          );
+          expect(
+            () {
+              reader.reset(prefix);
+              reader.skipValue();
+              reader.expectEnd();
+            },
+            throwsFormatException,
+            reason: 'skipValue truncation at $cut did not throw FormatException',
+          );
+        }
+        for (var cut = 0; cut < sample.length; cut++) {
+          final prefixStr = sample.substring(0, cut);
+          expect(
+            () => strDec.convert(prefixStr),
+            throwsFormatException,
+            reason: 'String truncation at $cut did not throw FormatException',
+          );
+        }
+      }
+    });
+
+    test('deterministic byte-mutation fuzzing only returns value or FormatException', () {
+      final rng = Random(42);
+      final dec = KochDecoder();
+      final strDec = KochStringDecoder();
+      final reader = KochReader();
+      final base = Uint8List.fromList(utf8.encode(
+        '{"id":12345,"name":"Matteo \\"Koch\\"","tags":["a","café","🚀"],"v":1.25e-2,"ok":true,"n":null}',
+      ));
+
+      for (var iter = 0; iter < 500; iter++) {
+        final mutated = Uint8List.fromList(base);
+        final edits = 1 + rng.nextInt(4);
+        for (var e = 0; e < edits; e++) {
+          mutated[rng.nextInt(mutated.length)] = rng.nextInt(256);
+        }
+
+        var decOk = false;
+        try {
+          dec.decodeBytes(mutated);
+          decOk = true;
+        } on FormatException {
+          decOk = false;
+        }
+
+        var skipOk = false;
+        try {
+          reader.reset(mutated);
+          reader.skipValue();
+          reader.expectEnd();
+          skipOk = true;
+        } on FormatException {
+          skipOk = false;
+        }
+
+        expect(skipOk, equals(decOk), reason: 'skipValue disagreed on fuzz #$iter');
+
+        String? asStr;
+        try {
+          asStr = utf8.decode(mutated);
+        } on FormatException {
+          asStr = null;
+        }
+        if (asStr != null) {
+          var strOk = false;
+          try {
+            strDec.convert(asStr);
+            strOk = true;
+          } on FormatException {
+            strOk = false;
+          }
+          expect(strOk, equals(decOk), reason: 'String decoder disagreed on fuzz #$iter');
+        }
+      }
     });
   });
 
